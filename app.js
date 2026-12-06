@@ -1,24 +1,46 @@
 // ====================================================================
-// NEBULA POS - CLOUD ADMIN CONTROLLER (PWA)
-// Real-time synchronization with Supabase REST API
+// NEBULA POS - REAL-TIME WEB ADMIN CONTROLLER (PWA)
+// Conexión directa en tiempo real con el servidor integrado del POS
 // ====================================================================
 
-const DEFAULT_CONFIG = {
-  apiUrl: 'https://dakzajlrtekdqyflpfyx.supabase.co/rest/v1',
-  apiKey: 'sb_publishable_iFRaYHJGGTPQb75Lu-KCFQ_atj6zVHv',
-  storeId: 'local_principal'
+const STORAGE_KEY = 'nebula_remote_config';
+
+let config = {
+  serverUrl: '', // Vacío = mismo origen (Wi-Fi local o Túnel Cloudflare)
+  token: ''
 };
 
-let config = { ...DEFAULT_CONFIG };
 let currentTab = 'sales';
 let currentFilter = 'today';
 let filterStartDate = null;
 let filterEndDate = null;
 let physicalInventoryItems = [];
 let allProducts = [];
+let editingProductSizes = [];
 let autoRefreshTimer = null;
 
-// Currency Formatter
+function isSameOriginHost() {
+  const host = window.location.hostname || '';
+  return host !== '' && !host.endsWith('github.io');
+}
+
+function getEffectiveBaseUrl(overrideServerUrl) {
+  const raw = overrideServerUrl !== undefined ? overrideServerUrl : config.serverUrl;
+  const trimmed = (raw || '').trim().replace(/\/+$/, '');
+  if (trimmed) return trimmed;
+  if (isSameOriginHost()) return window.location.origin;
+  return '';
+}
+
+const escapeHtml = (str) => {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+};
+
 const formatCurrency = (val) => {
   return new Intl.NumberFormat('es-CO', {
     style: 'currency',
@@ -27,7 +49,6 @@ const formatCurrency = (val) => {
   }).format(val || 0);
 };
 
-// Date Formatter
 const formatDate = (isoString) => {
   if (!isoString) return '-';
   const d = new Date(isoString);
@@ -42,71 +63,137 @@ const formatDate = (isoString) => {
   });
 };
 
-// API Fetch Helper
 async function apiRequest(endpoint, options = {}) {
-  const url = `${config.apiUrl.replace(/\/+$/, '')}/${endpoint.replace(/^\/+/, '')}`;
+  const baseUrl = getEffectiveBaseUrl();
+  if (!baseUrl) {
+    openAuthModal('Ingresa la URL de tu POS (Túnel Cloudflare o Wi-Fi).');
+    throw new Error('Falta URL del servidor POS');
+  }
+
+  const url = `${baseUrl}/api/${endpoint.replace(/^\/+/, '')}`;
   const headers = {
-    'apikey': config.apiKey,
     'Content-Type': 'application/json',
+    ...(config.token ? { 'X-Nebula-Token': config.token } : {}),
     ...(options.headers || {})
   };
 
-  // Only add Bearer header if key is a traditional JWT
-  if (config.apiKey && !config.apiKey.startsWith('sb_')) {
-    headers['Authorization'] = `Bearer ${config.apiKey}`;
-  }
-
   const res = await fetch(url, { ...options, headers });
-  if (!res.ok) {
-    const errorText = await res.text();
-    throw new Error(`HTTP ${res.status}: ${errorText || res.statusText}`);
+  if (res.status === 401) {
+    openAuthModal('Tu clave web es inválida o expiró. Vuelve a ingresarla.');
+    throw new Error('Acceso no autorizado');
   }
 
-  const contentType = res.headers.get('content-type');
-  if (contentType && contentType.includes('application/json')) {
+  if (!res.ok) {
+    let errMsg = res.statusText;
+    try {
+      const errBody = await res.json();
+      if (errBody && errBody.error) errMsg = errBody.error;
+    } catch {
+      errMsg = await res.text();
+    }
+    throw new Error(`HTTP ${res.status}: ${errMsg}`);
+  }
+
+  const contentType = res.headers.get('content-type') || '';
+  if (contentType.includes('application/json')) {
     return await res.json();
   }
   return null;
 }
 
-// Initialization
 document.addEventListener('DOMContentLoaded', () => {
   loadConfig();
   initServiceWorker();
   initEvents();
   initDateFilters();
   switchTab('sales');
-  refreshAllData();
 
-  // Auto refresh every 30 seconds
+  const baseUrl = getEffectiveBaseUrl();
+  if (!baseUrl || !config.token) {
+    openAuthModal();
+  } else {
+    refreshAllData();
+  }
+
   autoRefreshTimer = setInterval(() => {
-    refreshAllData(true);
-  }, 30000);
+    if (getEffectiveBaseUrl() && config.token && !document.getElementById('authModal').classList.contains('open')) {
+      refreshAllData(true);
+    }
+  }, 10000);
 });
 
-// Load Config from localStorage
 function loadConfig() {
-  const saved = localStorage.getItem('nebula_cloud_config');
+  const saved = localStorage.getItem(STORAGE_KEY);
   if (saved) {
     try {
-      config = { ...DEFAULT_CONFIG, ...JSON.parse(saved) };
-    } catch (e) {
-      config = { ...DEFAULT_CONFIG };
+      config = { ...config, ...JSON.parse(saved) };
+    } catch {
+      config = { serverUrl: '', token: '' };
     }
   }
-  document.getElementById('cfgApiUrl').value = config.apiUrl;
-  document.getElementById('cfgApiKey').value = config.apiKey;
-  document.getElementById('cfgStoreId').value = config.storeId;
+
+  const params = new URLSearchParams(window.location.search);
+  const urlServer = params.get('server');
+  const urlToken = params.get('token');
+  let changed = false;
+
+  if (urlServer !== null) {
+    config.serverUrl = urlServer.trim().replace(/\/+$/, '');
+    changed = true;
+  }
+  if (urlToken !== null && urlToken.trim() !== '') {
+    config.token = urlToken.trim();
+    changed = true;
+  }
+
+  if (changed) {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
+    try {
+      window.history.replaceState({}, document.title, window.location.pathname);
+    } catch { }
+  }
+
+  syncConfigInputs();
+}
+
+function syncConfigInputs() {
+  const cfgServer = document.getElementById('cfgServerUrl');
+  const cfgToken = document.getElementById('cfgToken');
+  const authServer = document.getElementById('authServerUrl');
+  const authGroup = document.getElementById('authServerGroup');
+
+  if (cfgServer) cfgServer.value = config.serverUrl || '';
+  if (cfgToken) cfgToken.value = config.token || '';
+  if (authServer) authServer.value = config.serverUrl || '';
+
+  if (authGroup) {
+    authGroup.style.display = isSameOriginHost() && !config.serverUrl ? 'none' : 'block';
+  }
 }
 
 function saveConfig(newConfig) {
   config = { ...config, ...newConfig };
-  localStorage.setItem('nebula_cloud_config', JSON.stringify(config));
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
+  syncConfigInputs();
   closeModal('settingsModal');
+  closeModal('authModal');
   refreshAllData();
 }
 
-// Service Worker Registration
+function openAuthModal(errorMessage) {
+  syncConfigInputs();
+  const errEl = document.getElementById('authError');
+  if (errEl) {
+    if (errorMessage) {
+      errEl.innerText = errorMessage;
+      errEl.style.display = 'block';
+    } else {
+      errEl.style.display = 'none';
+    }
+  }
+  document.getElementById('authModal').classList.add('open');
+}
+
 function initServiceWorker() {
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('./sw.js').catch((err) => {
@@ -115,17 +202,14 @@ function initServiceWorker() {
   }
 }
 
-// Event Listeners
 function initEvents() {
-  // Navigation
   document.querySelectorAll('.nav-tab, .mobile-nav-btn').forEach((btn) => {
-    btn.addEventListener('click', (e) => {
+    btn.addEventListener('click', () => {
       const tab = btn.dataset.tab;
       if (tab) switchTab(tab);
     });
   });
 
-  // Filter Pills
   document.querySelectorAll('.pill-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       document.querySelectorAll('.pill-btn').forEach((b) => b.classList.remove('active'));
@@ -136,7 +220,6 @@ function initEvents() {
     });
   });
 
-  // Apply custom dates
   document.getElementById('btnApplyDates')?.addEventListener('click', () => {
     document.querySelectorAll('.pill-btn').forEach((b) => b.classList.remove('active'));
     currentFilter = 'custom';
@@ -145,50 +228,90 @@ function initEvents() {
     loadSales();
   });
 
-  // Refresh Button
   document.getElementById('btnRefresh')?.addEventListener('click', () => {
     refreshAllData();
   });
 
-  // Settings Modal
   document.getElementById('btnSettings')?.addEventListener('click', () => {
+    syncConfigInputs();
     document.getElementById('settingsModal').classList.add('open');
   });
 
-  document.getElementById('settingsForm')?.addEventListener('submit', (e) => {
+  document.getElementById('btnLogout')?.addEventListener('click', () => {
+    config.token = '';
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
+    closeModal('settingsModal');
+    openAuthModal();
+  });
+
+  document.getElementById('settingsForm')?.addEventListener('submit', async (e) => {
     e.preventDefault();
-    saveConfig({
-      apiUrl: document.getElementById('cfgApiUrl').value.trim(),
-      apiKey: document.getElementById('cfgApiKey').value.trim(),
-      storeId: document.getElementById('cfgStoreId').value.trim()
-    });
+    const serverUrl = document.getElementById('cfgServerUrl').value.trim().replace(/\/+$/, '');
+    const pin = document.getElementById('cfgToken').value.trim();
+    await authenticateAndConnect(serverUrl, pin, null);
   });
 
-  // Store selector
-  document.getElementById('storeSelector')?.addEventListener('change', (e) => {
-    config.storeId = e.target.value;
-    refreshAllData();
+  document.getElementById('authForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const serverUrl = document.getElementById('authServerUrl').value.trim().replace(/\/+$/, '');
+    const pin = document.getElementById('authPin').value.trim();
+    const errEl = document.getElementById('authError');
+    await authenticateAndConnect(serverUrl, pin, errEl);
   });
 
-  // Add Stock Modal
   document.getElementById('btnOpenAddStock')?.addEventListener('click', () => {
     document.getElementById('addStockForm').reset();
     document.getElementById('addStockModal').classList.add('open');
   });
 
   document.getElementById('addStockForm')?.addEventListener('submit', handleAddStockSubmit);
-
-  // Edit Product Form
   document.getElementById('editProductForm')?.addEventListener('submit', handleEditProductSubmit);
 
-  // Product Search
   document.getElementById('productSearch')?.addEventListener('input', (e) => {
     const q = e.target.value.toLowerCase().trim();
-    renderProducts(allProducts.filter(p => p.name.toLowerCase().includes(q) || (p.category_name && p.category_name.toLowerCase().includes(q))));
+    renderProducts(allProducts.filter(p =>
+      p.name.toLowerCase().includes(q) ||
+      (p.category_name && p.category_name.toLowerCase().includes(q))
+    ));
   });
 }
 
-// Navigation Tabs
+async function authenticateAndConnect(serverUrl, pinOrPassword, errorEl) {
+  const baseUrl = getEffectiveBaseUrl(serverUrl);
+  if (!baseUrl) {
+    if (errorEl) {
+      errorEl.innerText = 'Debes ingresar la URL de tu POS.';
+      errorEl.style.display = 'block';
+    }
+    return;
+  }
+
+  try {
+    const res = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pin: pinOrPassword, username: 'admin', password: pinOrPassword })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || 'Clave incorrecta');
+    }
+
+    saveConfig({
+      serverUrl: serverUrl,
+      token: data.token || pinOrPassword
+    });
+  } catch (err) {
+    const msg = err.message || 'No se pudo conectar al POS';
+    if (errorEl) {
+      errorEl.innerText = msg;
+      errorEl.style.display = 'block';
+    } else {
+      alert(msg);
+    }
+  }
+}
+
 function switchTab(tabName) {
   currentTab = tabName;
   document.querySelectorAll('.nav-tab').forEach((tab) => {
@@ -202,7 +325,6 @@ function switchTab(tabName) {
   });
 }
 
-// Date Range Calculation (Local Timezone)
 const formatYMD = (d) => {
   const year = d.getFullYear();
   const month = String(d.getMonth() + 1).padStart(2, '0');
@@ -219,7 +341,6 @@ function initDateFilters() {
 
 function applyFilterDates() {
   const now = new Date();
-
   if (currentFilter === 'today') {
     filterStartDate = formatYMD(now);
     filterEndDate = formatYMD(now);
@@ -231,7 +352,7 @@ function applyFilterDates() {
   } else if (currentFilter === 'week') {
     const start = new Date(now);
     const day = start.getDay() || 7;
-    start.setDate(start.getDate() - day + 1); // Monday
+    start.setDate(start.getDate() - day + 1);
     filterStartDate = formatYMD(start);
     filterEndDate = formatYMD(now);
   } else if (currentFilter === 'month') {
@@ -244,13 +365,12 @@ function applyFilterDates() {
   }
 }
 
-// Global Data Refresh
-async function refreshAllData(silent = false) {
+async function refreshAllData() {
   const statusBadge = document.getElementById('statusBadge');
   const statusText = document.getElementById('statusText');
 
   try {
-    await loadStores();
+    await loadHealth();
     await Promise.all([
       loadSales(),
       loadInventory(),
@@ -261,37 +381,33 @@ async function refreshAllData(silent = false) {
 
     statusBadge.style.background = 'rgba(16, 185, 129, 0.15)';
     statusBadge.style.color = '#10B981';
-    statusText.innerText = 'En Línea';
+    statusText.innerText = 'En Vivo (POS)';
   } catch (err) {
     console.error('Data refresh error:', err);
     statusBadge.style.background = 'rgba(239, 68, 68, 0.15)';
     statusBadge.style.color = '#EF4444';
-    statusText.innerText = 'Error Conexión';
+    statusText.innerText = 'Sin Conexión';
   }
 }
 
-// 1. Stores
-async function loadStores() {
-  try {
-    const stores = await apiRequest('stores?select=*');
-    const select = document.getElementById('storeSelector');
-    if (stores && stores.length > 0) {
-      select.innerHTML = stores.map(s => `<option value="${s.id}" ${s.id === config.storeId ? 'selected' : ''}>${s.name}</option>`).join('');
-    }
-  } catch (e) {
-    // If stores table has no permission or is empty, fallback to configured
+async function loadHealth() {
+  const baseUrl = getEffectiveBaseUrl();
+  if (!baseUrl) return;
+  const res = await fetch(`${baseUrl}/api/health`);
+  if (!res.ok) throw new Error('POS no responde');
+  const health = await res.json();
+  const badge = document.getElementById('storeNameBadge');
+  if (badge && health.businessName) {
+    badge.innerText = health.businessName;
   }
 }
 
-// 2. Sales
 async function loadSales() {
-  let endpoint = `sales?store_id=eq.${config.storeId}&order=created_at.desc`;
-  if (filterStartDate) {
-    endpoint += `&created_at=gte.${filterStartDate}T00:00:00`;
-  }
-  if (filterEndDate) {
-    endpoint += `&created_at=lte.${filterEndDate}T23:59:59`;
-  }
+  const qs = new URLSearchParams();
+  if (filterStartDate) qs.set('start', filterStartDate);
+  if (filterEndDate) qs.set('end', filterEndDate);
+  const query = qs.toString();
+  const endpoint = query ? `sales?${query}` : 'sales';
 
   try {
     const sales = await apiRequest(endpoint);
@@ -301,7 +417,7 @@ async function loadSales() {
       <tr>
         <td colspan="7">
           <div class="empty-state">
-            <p style="color: var(--warning);">No se pudieron cargar las ventas: ${e.message}</p>
+            <p style="color: var(--warning);">No se pudieron cargar las ventas: ${escapeHtml(e.message)}</p>
           </div>
         </td>
       </tr>`;
@@ -317,7 +433,12 @@ function renderSales(sales) {
     const val = Number(s.total) || 0;
     totalSales += val;
     const method = (s.payment_method || '').toLowerCase();
-    if (method.includes('efectivo') || method.includes('cash')) {
+    if (method.includes('mixto') || method.includes('combinado')) {
+      const cashPart = s.cash_amount != null ? Number(s.cash_amount) : val;
+      const transPart = s.transfer_amount != null ? Number(s.transfer_amount) : Math.max(0, val - cashPart);
+      cashSales += cashPart;
+      cardSales += transPart;
+    } else if (method.includes('efectivo') || method.includes('cash')) {
       cashSales += val;
     } else {
       cardSales += val;
@@ -347,22 +468,24 @@ function renderSales(sales) {
     return;
   }
 
+  window._latestSalesById = new Map(sales.map(s => [String(s.id), s]));
+
   tbody.innerHTML = sales.map((s) => {
     const method = s.payment_method || 'Efectivo';
     let badgeClass = 'badge-cash';
     if (method.toLowerCase().includes('tarjeta')) badgeClass = 'badge-card';
-    if (method.toLowerCase().includes('transferencia')) badgeClass = 'badge-transfer';
+    if (method.toLowerCase().includes('transferencia') || method.toLowerCase().includes('mixto')) badgeClass = 'badge-transfer';
 
     return `
       <tr>
-        <td><strong>${s.turn_number || 'S/N'}</strong></td>
-        <td>${formatDate(s.created_at)}</td>
-        <td>${s.table_name || 'Mostrador'}</td>
-        <td>${s.user_name || 'Caja'}</td>
-        <td><span class="badge ${badgeClass}">${method}</span></td>
+        <td><strong>#${escapeHtml(s.turn_number || s.id)}</strong></td>
+        <td>${escapeHtml(formatDate(s.created_at))}</td>
+        <td>${escapeHtml(s.table_name || 'Mostrador')}</td>
+        <td>${escapeHtml(s.user_name || 'Caja')}</td>
+        <td><span class="badge ${badgeClass}">${escapeHtml(method)}</span></td>
         <td style="font-weight: 700; color: #FFF;">${formatCurrency(s.total)}</td>
         <td style="text-align: right;">
-          <button class="btn-secondary" style="padding: 5px 10px; font-size: 0.78rem;" onclick='viewTicketDetail(${JSON.stringify(s).replace(/'/g, "&apos;")})'>
+          <button class="btn-secondary" style="padding: 5px 10px; font-size: 0.78rem;" onclick="viewTicketDetail('${s.id}')">
             Ver Ticket
           </button>
         </td>
@@ -371,34 +494,27 @@ function renderSales(sales) {
   }).join('');
 }
 
-window.viewTicketDetail = function (sale) {
-  document.getElementById('modalTicketTitle').innerText = `Ticket ${sale.turn_number || ''}`;
+window.viewTicketDetail = function (saleId) {
+  const sale = window._latestSalesById?.get(String(saleId));
+  if (!sale) return;
+
+  document.getElementById('modalTicketTitle').innerText = `Ticket Turno #${sale.turn_number || sale.id}`;
   document.getElementById('modalTicketMeta').innerText = `${formatDate(sale.created_at)} | Mesa: ${sale.table_name || 'Sin Mesa'} | Cajero: ${sale.user_name || 'Caja'}`;
 
-  let items = [];
-  try {
-    if (typeof sale.items_json === 'string') {
-      items = JSON.parse(sale.items_json);
-    } else if (Array.isArray(sale.items_json)) {
-      items = sale.items_json;
-    }
-  } catch (e) {
-    items = [];
-  }
-
+  const items = Array.isArray(sale.items) ? sale.items : [];
   const itemsContainer = document.getElementById('modalTicketItems');
+
   if (items.length === 0) {
     itemsContainer.innerHTML = `<p style="color: var(--text-muted); padding: 12px 0;">No se detallaron ítems en el registro.</p>`;
   } else {
     itemsContainer.innerHTML = items.map(item => `
       <div class="ticket-item">
         <div>
-          <strong style="color: #FFF;">${item.Quantity || item.quantity || 1}x ${item.ProductName || item.name || 'Producto'}</strong>
-          ${item.SizeName || item.size ? `<span style="font-size: 0.75rem; color: #A78BFA; margin-left: 6px;">(${item.SizeName || item.size})</span>` : ''}
-          <div style="font-size: 0.75rem; color: var(--text-muted);">${formatCurrency(item.UnitPrice || item.price || 0)} c/u</div>
+          <strong style="color: #FFF;">${item.quantity || 1}x ${escapeHtml(item.product_name || 'Producto')}</strong>
+          <div style="font-size: 0.75rem; color: var(--text-muted);">${formatCurrency(item.unit_price || 0)} c/u</div>
         </div>
         <div style="font-weight: 700; color: #FFF;">
-          ${formatCurrency(item.Subtotal || item.total || ((item.Quantity || 1) * (item.UnitPrice || item.price || 0)))}
+          ${formatCurrency(item.subtotal || ((item.quantity || 1) * (item.unit_price || 0)))}
         </div>
       </div>
     `).join('');
@@ -411,10 +527,9 @@ window.viewTicketDetail = function (sale) {
   document.getElementById('ticketModal').classList.add('open');
 };
 
-// 3. Physical Inventory
 async function loadInventory() {
   try {
-    const items = await apiRequest(`physical_inventory?store_id=eq.${config.storeId}&order=name.asc`);
+    const items = await apiRequest('inventory');
     physicalInventoryItems = items || [];
     renderInventory(physicalInventoryItems);
   } catch (e) {
@@ -422,7 +537,7 @@ async function loadInventory() {
       <tr>
         <td colspan="6">
           <div class="empty-state">
-            <p style="color: var(--warning);">No se pudo cargar el inventario físico: ${e.message}</p>
+            <p style="color: var(--warning);">No se pudo cargar el inventario físico: ${escapeHtml(e.message)}</p>
           </div>
         </td>
       </tr>`;
@@ -433,7 +548,9 @@ function renderInventory(items) {
   const tbody = document.getElementById('inventoryTableBody');
   const select = document.getElementById('stockItemSelect');
 
-  select.innerHTML = items.map(item => `<option value="${item.id}">${item.name} (${item.unit_name || 'unidades'})</option>`).join('');
+  select.innerHTML = items.map(item =>
+    `<option value="${item.id}">${escapeHtml(item.name)} (${escapeHtml(item.unit_name || 'unidades')})</option>`
+  ).join('');
 
   if (items.length === 0) {
     tbody.innerHTML = `
@@ -441,33 +558,35 @@ function renderInventory(items) {
         <td colspan="6">
           <div class="empty-state">
             <div class="empty-icon">📦</div>
-            <p>No hay elementos de inventario físico registrados en esta sede.</p>
+            <p>No hay elementos de inventario físico registrados.</p>
           </div>
         </td>
       </tr>`;
     return;
   }
 
+  window._inventoryById = new Map(items.map(i => [String(i.id), i]));
+
   tbody.innerHTML = items.map(item => {
     const isLow = Number(item.current_stock) <= Number(item.min_stock);
     return `
       <tr>
-        <td><strong style="color: #FFF;">${item.name}</strong></td>
+        <td><strong style="color: #FFF;">${escapeHtml(item.name)}</strong></td>
         <td style="font-size: 1.05rem; font-weight: 800; color: ${isLow ? '#F87171' : '#34D399'};">
           ${item.current_stock}
         </td>
         <td style="color: var(--text-muted);">${item.min_stock}</td>
-        <td>${item.unit_name || 'unidades'}</td>
+        <td>${escapeHtml(item.unit_name || 'unidades')}</td>
         <td>
           <span class="badge ${isLow ? 'badge-danger' : 'badge-success'}">
             ${isLow ? '⚠️ Stock Bajo' : '✓ Stock Óptimo'}
           </span>
         </td>
         <td style="text-align: right; white-space: nowrap;">
-          <button class="btn-secondary" style="padding: 5px 10px; font-size: 0.78rem; margin-right: 4px;" onclick='openQuickStockModal("${item.id}")'>
+          <button class="btn-secondary" style="padding: 5px 10px; font-size: 0.78rem; margin-right: 4px;" onclick="openQuickStockModal('${item.id}')">
             ➕ Añadir
           </button>
-          <button class="btn-secondary" style="padding: 5px 10px; font-size: 0.78rem; color: #EF4444;" onclick='deletePhysicalItemCloud("${item.id}", "${item.name}")'>
+          <button class="btn-secondary" style="padding: 5px 10px; font-size: 0.78rem; color: #EF4444;" onclick="deletePhysicalItem('${item.id}')">
             🗑 Eliminar
           </button>
         </td>
@@ -476,10 +595,15 @@ function renderInventory(items) {
   }).join('');
 }
 
-window.deletePhysicalItemCloud = async function(itemId, itemName) {
-  if (!confirm(`¿Estás seguro de que deseas eliminar '${itemName}' de la nube?`)) return;
+window.deletePhysicalItem = async function(itemId) {
+  const item = window._inventoryById?.get(String(itemId));
+  const name = item?.name || 'este elemento';
+  if (!confirm(`¿Estás seguro de eliminar '${name}' del POS?`)) return;
   try {
-    await apiRequest(`physical_inventory?id=eq.${itemId}`, { method: 'DELETE' });
+    await apiRequest('inventory/delete', {
+      method: 'POST',
+      body: JSON.stringify({ id: Number(itemId) })
+    });
     await loadInventory();
     await loadInventoryLogs();
   } catch (err) {
@@ -489,7 +613,7 @@ window.deletePhysicalItemCloud = async function(itemId, itemName) {
 
 window.openQuickStockModal = function(itemId) {
   document.getElementById('addStockForm').reset();
-  document.getElementById('stockItemSelect').value = itemId;
+  document.getElementById('stockItemSelect').value = String(itemId);
   document.getElementById('addStockModal').classList.add('open');
 };
 
@@ -500,40 +624,13 @@ async function handleAddStockSubmit(e) {
   btn.innerText = 'Guardando...';
 
   try {
-    const itemId = document.getElementById('stockItemSelect').value;
+    const itemId = Number(document.getElementById('stockItemSelect').value);
     const qty = Number(document.getElementById('stockQuantity').value);
     const concept = document.getElementById('stockConcept').value.trim();
 
-    const targetItem = physicalInventoryItems.find(i => i.id === itemId);
-    if (!targetItem) throw new Error('Elemento no encontrado');
-
-    const previousStock = Number(targetItem.current_stock) || 0;
-    const newStock = previousStock + qty;
-
-    // 1. Update physical_inventory
-    await apiRequest(`physical_inventory?id=eq.${itemId}`, {
-      method: 'PATCH',
-      body: JSON.stringify({
-        current_stock: newStock,
-        updated_at: new Date().toISOString()
-      }),
-      headers: { 'Prefer': 'return=representation' }
-    });
-
-    // 2. Insert audit log
-    await apiRequest('physical_inventory_logs', {
+    await apiRequest('inventory/add-stock', {
       method: 'POST',
-      body: JSON.stringify({
-        id: `${config.storeId}_log_${Date.now()}`,
-        store_id: config.storeId,
-        item_id: itemId,
-        item_name: targetItem.name,
-        concept: concept,
-        quantity: qty,
-        previous_stock: previousStock,
-        new_stock: newStock,
-        created_at: new Date().toISOString()
-      })
+      body: JSON.stringify({ itemId, quantity: qty, concept })
     });
 
     closeModal('addStockModal');
@@ -547,10 +644,9 @@ async function handleAddStockSubmit(e) {
   }
 }
 
-// 4. Inventory Movement Logs
 async function loadInventoryLogs() {
   try {
-    const logs = await apiRequest(`physical_inventory_logs?store_id=eq.${config.storeId}&order=created_at.desc&limit=25`);
+    const logs = await apiRequest('inventory/logs?limit=30');
     const tbody = document.getElementById('inventoryLogsBody');
 
     if (!logs || logs.length === 0) {
@@ -569,9 +665,9 @@ async function loadInventoryLogs() {
       const isPositive = Number(l.quantity) > 0;
       return `
         <tr>
-          <td>${formatDate(l.created_at)}</td>
-          <td><strong style="color: #FFF;">${l.item_name}</strong></td>
-          <td style="color: var(--text-muted);">${l.concept || 'Movimiento'}</td>
+          <td>${escapeHtml(formatDate(l.created_at))}</td>
+          <td><strong style="color: #FFF;">${escapeHtml(l.item_name)}</strong></td>
+          <td style="color: var(--text-muted);">${escapeHtml(l.concept || 'Movimiento')}</td>
           <td style="font-weight: 700; color: ${isPositive ? '#34D399' : '#F87171'};">
             ${isPositive ? `+${l.quantity}` : l.quantity}
           </td>
@@ -580,23 +676,24 @@ async function loadInventoryLogs() {
         </tr>
       `;
     }).join('');
-  } catch (e) {
-    // Silent on log error
-  }
+  } catch { }
 }
 
-// 5. Products & Prices
 async function loadProducts() {
   try {
-    const products = await apiRequest(`products?store_id=eq.${config.storeId}&order=category_name.asc,name.asc`);
+    const products = await apiRequest('products');
     allProducts = products || [];
-    renderProducts(allProducts);
+    const q = (document.getElementById('productSearch')?.value || '').toLowerCase().trim();
+    const filtered = q
+      ? allProducts.filter(p => p.name.toLowerCase().includes(q) || (p.category_name && p.category_name.toLowerCase().includes(q)))
+      : allProducts;
+    renderProducts(filtered);
   } catch (e) {
     document.getElementById('productsTableBody').innerHTML = `
       <tr>
         <td colspan="6">
           <div class="empty-state">
-            <p style="color: var(--warning);">No se pudieron cargar los productos: ${e.message}</p>
+            <p style="color: var(--warning);">No se pudieron cargar los productos: ${escapeHtml(e.message)}</p>
           </div>
         </td>
       </tr>`;
@@ -611,40 +708,71 @@ function renderProducts(products) {
         <td colspan="6">
           <div class="empty-state">
             <div class="empty-icon">🍸</div>
-            <p>No se encontraron productos en el catálogo de esta sede.</p>
+            <p>No se encontraron productos en el catálogo.</p>
           </div>
         </td>
       </tr>`;
     return;
   }
 
-  tbody.innerHTML = products.map(p => `
-    <tr>
-      <td><strong style="color: #FFF;">${p.name}</strong></td>
-      <td><span class="badge badge-card">${p.category_name || 'General'}</span></td>
-      <td style="font-size: 1.05rem; font-weight: 800; color: #FFF;">${formatCurrency(p.price)}</td>
-      <td>
-        ${p.is_physical_inventory_tracked ? `<span class="badge badge-success">📦 Descuenta Físico (${p.physical_inventory_units_per_product || 1})</span>` : `<span style="color: var(--text-muted); font-size: 0.8rem;">Estándar</span>`}
-      </td>
-      <td>
-        <span class="badge ${p.is_active ? 'badge-success' : 'badge-danger'}">
-          ${p.is_active ? 'Activo' : 'Inactivo'}
-        </span>
-      </td>
-      <td style="text-align: right;">
-        <button class="btn-secondary" style="padding: 5px 10px; font-size: 0.78rem;" onclick='openEditProductModal(${JSON.stringify(p).replace(/'/g, "&apos;")})'>
-          ✏️ Modificar
-        </button>
-      </td>
-    </tr>
-  `).join('');
+  window._productsById = new Map(products.map(p => [String(p.id), p]));
+
+  tbody.innerHTML = products.map(p => {
+    const sizesHtml = Array.isArray(p.sizes) && p.sizes.length > 0
+      ? `<div style="font-size: 0.76rem; color: var(--text-muted); margin-top: 2px;">${p.sizes.map(s => `${escapeHtml(s.name)}: ${formatCurrency(s.price)}`).join(' | ')}</div>`
+      : '';
+
+    return `
+      <tr>
+        <td><strong style="color: #FFF;">${escapeHtml(p.name)}</strong></td>
+        <td><span class="badge badge-card">${escapeHtml(p.category_name || 'General')}</span></td>
+        <td>
+          <div style="font-size: 1.05rem; font-weight: 800; color: #FFF;">${formatCurrency(p.price)}</div>
+          ${sizesHtml}
+        </td>
+        <td>
+          ${p.is_physical_inventory_tracked
+            ? `<span class="badge badge-success">📦 Descuenta Físico</span>`
+            : `<span style="color: var(--text-muted); font-size: 0.8rem;">Estándar</span>`}
+        </td>
+        <td>
+          <span class="badge ${p.is_active ? 'badge-success' : 'badge-danger'}">
+            ${p.is_active ? 'Activo' : 'Inactivo'}
+          </span>
+        </td>
+        <td style="text-align: right;">
+          <button class="btn-secondary" style="padding: 5px 10px; font-size: 0.78rem;" onclick="openEditProductModal('${p.id}')">
+            ✏️ Modificar
+          </button>
+        </td>
+      </tr>
+    `;
+  }).join('');
 }
 
-window.openEditProductModal = function(prod) {
+window.openEditProductModal = function(prodId) {
+  const prod = window._productsById?.get(String(prodId));
+  if (!prod) return;
+
   document.getElementById('editProductId').value = prod.id;
   document.getElementById('editProductName').value = prod.name;
   document.getElementById('editProductPrice').value = prod.price || 0;
   document.getElementById('editProductActive').value = prod.is_active ? 'true' : 'false';
+
+  const container = document.getElementById('editProductSizesContainer');
+  editingProductSizes = Array.isArray(prod.sizes) ? prod.sizes : [];
+
+  if (editingProductSizes.length > 0) {
+    container.innerHTML = editingProductSizes.map(sz => `
+      <div class="form-group">
+        <label class="form-label">Presentación: ${escapeHtml(sz.name)} ($ COP)</label>
+        <input type="number" class="form-control size-price-input" data-size-id="${sz.id}" value="${sz.price || 0}" min="0" step="100" required>
+      </div>
+    `).join('');
+  } else {
+    container.innerHTML = '';
+  }
+
   document.getElementById('editProductModal').classList.add('open');
 };
 
@@ -655,18 +783,19 @@ async function handleEditProductSubmit(e) {
   btn.innerText = 'Actualizando...';
 
   try {
-    const prodId = document.getElementById('editProductId').value;
+    const prodId = Number(document.getElementById('editProductId').value);
     const price = Number(document.getElementById('editProductPrice').value);
     const isActive = document.getElementById('editProductActive').value === 'true';
 
-    await apiRequest(`products?id=eq.${prodId}`, {
-      method: 'PATCH',
-      body: JSON.stringify({
-        price: price,
-        is_active: isActive,
-        updated_at: new Date().toISOString()
-      }),
-      headers: { 'Prefer': 'return=representation' }
+    const sizeInputs = document.querySelectorAll('.size-price-input');
+    const sizes = Array.from(sizeInputs).map(inp => ({
+      id: Number(inp.dataset.sizeId),
+      price: Number(inp.value)
+    }));
+
+    await apiRequest('products/update', {
+      method: 'POST',
+      body: JSON.stringify({ id: prodId, price, is_active: isActive, sizes })
     });
 
     closeModal('editProductModal');
@@ -679,10 +808,9 @@ async function handleEditProductSubmit(e) {
   }
 }
 
-// 6. Shift Reports
 async function loadShifts() {
   try {
-    const shifts = await apiRequest(`shift_reports?store_id=eq.${config.storeId}&order=created_at.desc&limit=30`);
+    const shifts = await apiRequest('shifts?limit=30');
     const tbody = document.getElementById('shiftsTableBody');
 
     if (!shifts || shifts.length === 0) {
@@ -691,7 +819,7 @@ async function loadShifts() {
           <td colspan="7">
             <div class="empty-state">
               <div class="empty-icon">⏰</div>
-              <p>No hay reportes de cierre de turno registrados.</p>
+              <p>No hay reportes de turno registrados.</p>
             </div>
           </td>
         </tr>`;
@@ -699,39 +827,36 @@ async function loadShifts() {
     }
 
     tbody.innerHTML = shifts.map(s => {
-      let discountsText = '-';
-      try {
-        const d = typeof s.physical_discounts_json === 'string' ? JSON.parse(s.physical_discounts_json) : s.physical_discounts_json;
-        if (Array.isArray(d) && d.length > 0) {
-          discountsText = d.map(item => `${item.ItemName || item.name}: ${item.TotalDiscounted || item.qty}`).join(', ');
-        }
-      } catch (e) { }
+      const discounts = Array.isArray(s.physical_discounts) ? s.physical_discounts : [];
+      const discountsText = discounts.length > 0
+        ? discounts.map(d => `${escapeHtml(d.item_name)}: ${d.quantity}`).join(', ')
+        : '-';
+      const isOpen = (s.status || '').toUpperCase() === 'OPEN';
 
       return `
         <tr>
-          <td><strong>#${s.shift_id || s.id}</strong></td>
-          <td>${s.user_name || 'Cajero'}</td>
-          <td>${formatDate(s.started_at)}</td>
-          <td>${formatDate(s.ended_at)}</td>
+          <td>
+            <strong>#${s.shift_id || s.id}</strong>
+            ${isOpen ? '<span class="badge badge-success" style="margin-left: 6px;">Abierto</span>' : ''}
+          </td>
+          <td>${escapeHtml(s.user_name || 'Cajero')}</td>
+          <td>${escapeHtml(formatDate(s.started_at))}</td>
+          <td>${s.ended_at ? escapeHtml(formatDate(s.ended_at)) : '<span style="color: #34D399;">En curso</span>'}</td>
           <td style="font-weight: 700; color: #34D399;">${formatCurrency(s.total_sales)}</td>
           <td style="color: #F87171;">${formatCurrency(s.total_expenses)}</td>
           <td style="font-size: 0.8rem; color: #A78BFA;">${discountsText}</td>
         </tr>
       `;
     }).join('');
-  } catch (e) {
-    // Silent on shifts error
-  }
+  } catch { }
 }
 
-// Close Modal Helper
 window.closeModal = function(modalId) {
   document.getElementById(modalId)?.classList.remove('open');
 };
 
-// Close modal when clicking on backdrop
 window.addEventListener('click', (e) => {
-  if (e.target.classList.contains('modal-backdrop')) {
+  if (e.target.classList.contains('modal-backdrop') && e.target.id !== 'authModal') {
     e.target.classList.remove('open');
   }
 });

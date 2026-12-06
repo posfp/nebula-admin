@@ -1,4 +1,4 @@
-const CACHE_NAME = 'nebula-admin-v1';
+const CACHE_NAME = 'nebula-admin-v3';
 const ASSETS = [
   './',
   './index.html',
@@ -33,18 +33,28 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
-  // Pass Supabase API requests directly to network
-  if (event.request.url.includes('supabase.co')) {
+  // Pass API requests directly to network
+  if (event.request.url.includes('/api/') || event.request.url.includes('supabase.co')) {
     return;
   }
 
+  // Network First for assets, Cache fallback
   event.respondWith(
-    caches.match(event.request).then((cachedResponse) => {
-      return cachedResponse || fetch(event.request).catch(() => {
-        if (event.request.mode === 'navigate') {
-          return caches.match('./index.html');
+    fetch(event.request)
+      .then((networkResponse) => {
+        if (networkResponse && networkResponse.status === 200 && event.request.method === 'GET') {
+          const responseClone = networkResponse.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, responseClone));
         }
-      });
-    })
+        return networkResponse;
+      })
+      .catch(() => {
+        return caches.match(event.request).then((cachedResponse) => {
+          if (cachedResponse) return cachedResponse;
+          if (event.request.mode === 'navigate') {
+            return caches.match('./index.html');
+          }
+        });
+      })
   );
 });

@@ -26,9 +26,9 @@
         <div>
           <div style="display: flex; align-items: center; gap: 8px;">
             <h1 class="brand-title">NEBULA POS</h1>
-            <span class="brand-badge">CLOUD ADMIN</span>
+            <span class="brand-badge">TIEMPO REAL</span>
           </div>
-          <small style="color: var(--text-muted); font-size: 0.75rem;">Sincronización en Vivo</small>
+          <small style="color: var(--text-muted); font-size: 0.75rem;">Conexión Directa al POS (0s Demora)</small>
         </div>
       </div>
 
@@ -50,13 +50,11 @@
 
       <!-- Controls -->
       <div class="header-controls">
-        <select id="storeSelector" class="store-selector" title="Seleccionar Sede">
-          <option value="local_principal">Sede Principal</option>
-        </select>
+        <span id="storeNameBadge" class="store-selector" style="cursor: default;">NEBULA POS</span>
 
         <div id="statusBadge" class="status-badge">
           <span class="status-dot"></span>
-          <span id="statusText">Conectado</span>
+          <span id="statusText">Conectando...</span>
         </div>
 
         <button id="btnRefresh" class="btn-icon" title="Refrescar datos en vivo">
@@ -406,9 +404,10 @@
           <input type="text" id="editProductName" class="form-control" readonly style="opacity: 0.8;">
         </div>
         <div class="form-group">
-          <label class="form-label">Precio ($ COP)</label>
+          <label class="form-label">Precio Base ($ COP)</label>
           <input type="number" id="editProductPrice" class="form-control" min="0" step="100" required>
         </div>
+        <div id="editProductSizesContainer"></div>
         <div class="form-group">
           <label class="form-label">Estado en Menú</label>
           <select id="editProductActive" class="form-control">
@@ -424,30 +423,55 @@
     </div>
   </div>
 
-  <!-- MODAL: Cloud Settings -->
+  <!-- MODAL: Connection & Auth Settings -->
   <div id="settingsModal" class="modal-backdrop">
     <div class="modal-dialog">
       <div class="modal-header">
-        <h3 class="modal-title">⚙️ Conexión Multi-Local Supabase</h3>
+        <h3 class="modal-title">⚙️ Conexión Directa con Nebula POS</h3>
         <button class="btn-icon modal-close" onclick="closeModal('settingsModal')">✕</button>
       </div>
       <form id="settingsForm">
         <div class="form-group">
-          <label class="form-label">Supabase URL</label>
-          <input type="url" id="cfgApiUrl" class="form-control" required>
+          <label class="form-label">URL del POS (Vacío si abres directo desde Wi-Fi o Túnel)</label>
+          <input type="text" id="cfgServerUrl" class="form-control" placeholder="Ej: https://xxx.trycloudflare.com">
         </div>
         <div class="form-group">
-          <label class="form-label">Supabase API Key (Publishable / Anon)</label>
-          <input type="password" id="cfgApiKey" class="form-control" required>
+          <label class="form-label">Clave / PIN de Acceso Web</label>
+          <input type="password" id="cfgToken" class="form-control" placeholder="PIN configurado en Nebula POS" required>
+        </div>
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-top: 24px;">
+          <button type="button" id="btnLogout" class="btn-secondary" style="color: #F87171;">Cerrar Sesión</button>
+          <div style="display: flex; gap: 10px;">
+            <button type="button" class="btn-secondary" onclick="closeModal('settingsModal')">Cerrar</button>
+            <button type="submit" class="btn-primary">Guardar y Conectar</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: Lock Screen / Auth -->
+  <div id="authModal" class="modal-backdrop">
+    <div class="modal-dialog" style="max-width: 420px;">
+      <div class="modal-header">
+        <h3 class="modal-title">🔐 Acceso al Panel Nebula POS</h3>
+      </div>
+      <p style="color: var(--text-muted); font-size: 0.85rem; margin-bottom: 16px;">
+        Ingresa la Clave / PIN Web que aparece en <strong>Configuración → Panel Web en Tiempo Real</strong> en el PC de la caja.
+      </p>
+      <form id="authForm">
+        <div id="authServerGroup" class="form-group">
+          <label class="form-label">URL del POS (Wi-Fi o Túnel Cloudflare)</label>
+          <input type="text" id="authServerUrl" class="form-control" placeholder="https://xxxx.trycloudflare.com">
         </div>
         <div class="form-group">
-          <label class="form-label">Sede / Store ID</label>
-          <input type="text" id="cfgStoreId" class="form-control" required>
+          <label class="form-label">Clave / PIN Web (o contraseña admin)</label>
+          <input type="password" id="authPin" class="form-control" placeholder="Ej: 482910" required>
         </div>
-        <div style="display: flex; justify-content: flex-end; gap: 10px; margin-top: 24px;">
-          <button type="button" class="btn-secondary" onclick="closeModal('settingsModal')">Cerrar</button>
-          <button type="submit" class="btn-primary">Guardar Configuración</button>
-        </div>
+        <p id="authError" style="color: #F87171; font-size: 0.82rem; margin-bottom: 12px; display: none;"></p>
+        <button type="submit" id="btnAuthSubmit" class="btn-primary" style="width: 100%; justify-content: center;">
+          Conectar en Tiempo Real
+        </button>
       </form>
     </div>
   </div>
